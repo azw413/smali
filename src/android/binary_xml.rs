@@ -204,8 +204,10 @@ impl StringPoolBuilder {
 
     fn with_strings(strings: Vec<String>) -> Self {
         let mut builder = StringPoolBuilder::new();
+        // A pool can hold the same text twice; the first slot answers
+        // `index_of`, as `register_framework_attribute` assumes.
         for (idx, value) in strings.into_iter().enumerate() {
-            builder.indices.insert(value.clone(), idx as u32);
+            builder.indices.entry(value.clone()).or_insert(idx as u32);
             builder.strings.push(value);
         }
         builder
@@ -1131,9 +1133,32 @@ fn attribute_resource_id(
     pool: &StringPoolBuilder,
     resource_map: &[u32],
 ) -> u32 {
-    pool.index_of(&attr.name)
+    attribute_name_index(attr, pool, resource_map)
         .and_then(|name_idx| resource_map.get(name_idx as usize).copied())
         .unwrap_or(0)
+}
+
+/// String-pool slot to write as an attribute's name. The resource map is
+/// indexed by that slot, and a pool can hold the same text in several
+/// slots with different ids (Clash of Clans' manifest has two `value`
+/// strings, mapped to `android:value` and `android:resource`), so an
+/// attribute that knows its id takes the slot that maps to it.
+fn attribute_name_index(
+    attr: &ManifestAttribute,
+    pool: &StringPoolBuilder,
+    resource_map: &[u32],
+) -> Option<u32> {
+    if let Some(rid) = attr.resource_id {
+        let slot = pool
+            .strings
+            .iter()
+            .enumerate()
+            .position(|(i, s)| *s == attr.name && resource_map.get(i) == Some(&rid));
+        if let Some(i) = slot {
+            return Some(i as u32);
+        }
+    }
+    pool.index_of(&attr.name)
 }
 
 /// Compute the order in which attributes should be emitted. Android's
@@ -1195,7 +1220,7 @@ fn write_start_element(
     write_u16(buf, 0); // styleIndex
     let order = sorted_attribute_indices(&element.attributes, pool, resource_map);
     for &i in &order {
-        write_attribute(buf, &element.attributes[i], pool)?;
+        write_attribute(buf, &element.attributes[i], pool, resource_map)?;
     }
     finalize_chunk(buf, chunk_start);
     Ok(())
@@ -1254,6 +1279,7 @@ fn write_attribute(
     buf: &mut Vec<u8>,
     attr: &ManifestAttribute,
     pool: &StringPoolBuilder,
+    resource_map: &[u32],
 ) -> BinaryXmlResult<()> {
     let ns_idx = if let Some(uri) = &attr.namespace_uri {
         pool.index_of(uri).ok_or_else(|| {
@@ -1262,8 +1288,7 @@ fn write_attribute(
     } else {
         NO_ENTRY_INDEX
     };
-    let name_idx = pool
-        .index_of(&attr.name)
+    let name_idx = attribute_name_index(attr, pool, resource_map)
         .ok_or_else(|| BinaryXmlError::MalformedDocument("Missing attribute name string".into()))?;
     let raw = attr
         .raw_value
@@ -1906,6 +1931,45 @@ mod tests {
     use super::*;
     use crate::android::zip::ApkFile;
     use std::fs;
+
+    #[test]
+    fn duplicate_attribute_name_strings_keep_their_resource_ids() {
+        // Clash of Clans' manifest: two `value` strings, the first mapped
+        // to android:value and the second to android:resource. Every
+        // android:value must still be written through the first.
+        const VALUE: u32 = 0x0101_0024;
+        const RESOURCE: u32 = 0x0101_0025;
+        let mut manifest = AndroidManifest::new();
+        manifest.string_pool = vec!["value".into(), "resource".into(), "value".into()];
+        manifest.resource_map = vec![VALUE, RESOURCE, RESOURCE];
+        let mut md = ManifestElement::new("meta-data");
+        let mut by_id = ManifestAttribute::with_namespace_and_uri(
+            "android",
+            ANDROID_NAMESPACE_URI,
+            "value",
+            ManifestValue::String("x".into()),
+        );
+        by_id.resource_id = Some(VALUE);
+        md.set_attribute(by_id);
+        manifest.root_mut().append_child(md);
+        let mut injected = ManifestElement::new("meta-data");
+        injected.set_attribute(ManifestAttribute::with_namespace_and_uri(
+            "android",
+            ANDROID_NAMESPACE_URI,
+            "value",
+            ManifestValue::String("y".into()),
+        ));
+        manifest.root_mut().append_child(injected);
+
+        let back = AndroidManifest::from_bytes(&manifest.to_bytes().unwrap()).unwrap();
+        let ids: Vec<Option<u32>> = back
+            .root()
+            .children
+            .iter()
+            .map(|c| c.attributes.iter().find(|a| a.name == "value").and_then(|a| a.resource_id))
+            .collect();
+        assert_eq!(ids, vec![Some(VALUE), Some(VALUE)]);
+    }
 
     #[test]
     fn parses_rootbeer_manifest() {
